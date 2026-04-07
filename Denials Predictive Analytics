@@ -1,0 +1,392 @@
+Python code for Denials Predictive Analytics
+
+import pandas as pd
+import openpyxl
+import numpy as np
+from pathlib import Path
+import warnings
+
+warnings.filterwarnings('ignore')
+
+
+# ============================================================================
+# DENIAL PREDICTION ANALYTICS - WORKFLOW
+# ============================================================================
+# Objective: Match claims from Denials Consolidation with training data
+# from Denial Analysis Prevention using Practice, Insurance, Procedure Code,
+# and ICD Codes, then retrieve associated denial attributes
+
+class DenialPredictionAnalytics:
+    """
+    Class to handle denial prediction analytics workflow:
+    1. Load training data (Denial Analysis Prevention)
+    2. Load consolidation data (Denials Consolidation)
+    3. Match records based on Practice, Insurance, Procedure Code, ICD Codes
+    4. Enrich consolidation data with denial attributes from training data
+    5. Generate predictions and reports
+    """
+
+    def __init__(self, file_path):
+        """
+        Initialize with the folder path containing both Excel files
+
+        Args:
+            file_path (str): Path to folder containing both Excel files
+        """
+        self.file_path = Path(file_path)
+        self.training_df = None
+        self.consolidation_df = None
+        self.matched_df = None
+        self.unmatched_df = None
+
+        # Column definitions
+        self.match_columns = ['Practice','Provider Name', 'Insurance Name', 'Procedure Code', 'ICD Codes']
+        self.target_columns = [
+            'Code','Reason', 'Denial Type', 'Root Cause', 'Corrective Action',
+            'Preventive Action', 'RCX Rules', 'Adj Master', 'Operational Impact',
+            'Responsible Party', 'Criticality', 'Notes', 'Sample Impacted Claim'
+        ]
+
+    def load_excel_files(self):
+        """
+        Load both Excel files from the specified directory
+
+        Returns:
+            bool: True if both files loaded successfully, False otherwise
+        """
+        try:
+            # Find files
+            training_file = None
+            consolidation_file = None
+
+            for file in self.file_path.glob('*.xls*'):
+                if 'Denial Analysis Prevention' in file.name:
+                    training_file = file
+                elif 'Denials Consolidation' in file.name:
+                    consolidation_file = file
+
+            if training_file is None or consolidation_file is None:
+                print("❌ Error: Could not find both required files")
+                print(f"   Looking for files in: {self.file_path}")
+                print(f"   Found files: {list(self.file_path.glob('*.xls*'))}")
+                return False
+
+            print(f"✓ Loading Training Data: {training_file.name}")
+            self.training_df = pd.read_excel(training_file, sheet_name='Raw Data')
+
+            print(f"✓ Loading Consolidation Data: {consolidation_file.name}")
+            self.consolidation_df = pd.read_excel(consolidation_file, sheet_name='Raw Data')
+
+            print(f"\n📊 Data Loaded Successfully:")
+            print(f"   Training Data Shape: {self.training_df.shape}")
+            print(f"   Consolidation Data Shape: {self.consolidation_df.shape}")
+
+            return True
+
+        except Exception as e:
+            print(f"❌ Error loading files: {str(e)}")
+            return False
+
+    def clean_code_column(self, value):
+        """
+        Clean and normalize code columns (Procedure Code, ICD Codes)
+        Handles multiple codes separated by different delimiters
+
+        Args:
+            value: Value from code column (can be string, list, NaN)
+
+        Returns:
+            set: Normalized set of codes
+        """
+        if pd.isna(value):
+            return set()
+
+        # Convert to string and split by common delimiters
+        value_str = str(value).strip()
+
+        # Split by comma, semicolon, pipe, or space
+        codes = []
+        for delimiter in [',', ';', '|']:
+            if delimiter in value_str:
+                codes = value_str.split(delimiter)
+                break
+
+        if not codes:
+            codes = [value_str]
+
+        # Clean and normalize codes
+        normalized_codes = set()
+        for code in codes:
+            code_clean = code.strip().upper()
+            if code_clean:
+                normalized_codes.add(code_clean)
+
+        return normalized_codes
+
+    def prepare_data(self):
+        """
+        Prepare data for matching:
+        - Normalize column names
+        - Clean code columns
+        - Handle missing values
+        """
+        print("\n🔧 Preparing Data...")
+
+        # Standardize column names (remove extra spaces)
+        self.training_df.columns = self.training_df.columns.str.strip()
+        self.consolidation_df.columns = self.consolidation_df.columns.str.strip()
+
+        # Normalize practice and insurance names
+        self.training_df['Practice'] = self.training_df['Practice'].str.strip().str.upper()
+        self.training_df['Insurance Name'] = self.training_df['Insurance Name'].str.strip().str.upper()
+        self.training_df['Provider Name'] = self.training_df['Provider Name'].str.strip().str.upper()
+
+        self.consolidation_df['Practice'] = self.consolidation_df['Practice'].str.strip().str.upper()
+        self.consolidation_df['Insurance Name'] = self.consolidation_df['Insurance Name'].str.strip().str.upper()
+        self.consolidation_df['Provider Name'] = self.consolidation_df['Provider Name'].str.strip().str.upper()
+
+        # Clean procedure codes
+        self.training_df['Procedure_Codes_Set'] = self.training_df['Procedure Code'].apply(self.clean_code_column)
+        self.consolidation_df['Procedure_Codes_Set'] = self.consolidation_df['Procedure Code'].apply(
+            self.clean_code_column)
+
+        # Clean ICD codes
+        self.training_df['ICD_Codes_Set'] = self.training_df['ICD Codes'].apply(self.clean_code_column)
+        self.consolidation_df['ICD_Codes_Set'] = self.consolidation_df['ICD Codes'].apply(self.clean_code_column)
+
+        print("✓ Data preparation complete")
+
+    def match_records(self, match_on_procedure_only=False, match_on_icd_only=False):
+        """
+        Match consolidation records with training data
+
+        Matching Strategy:
+        1. Match Practice + Insurance Name (required)
+        2. Match if ANY Procedure Code OR ICD Code overlaps
+        3. If no match found, create unmatched record
+
+        Args:
+            match_on_procedure_only (bool): If True, match only on procedure codes
+            match_on_icd_only (bool): If True, match only on ICD codes
+        """
+        print("\n🔗 Matching Records...")
+
+        matched_records = []
+        unmatched_records = []
+
+        for idx, consol_row in self.consolidation_df.iterrows():
+            consol_practice = consol_row['Practice']
+            consol_insurance = consol_row['Insurance Name']
+            consol_Provider = consol_row['Provider Name']
+            consol_procedure = consol_row['Procedure_Codes_Set']
+            consol_icd = consol_row['ICD_Codes_Set']
+
+            # Find matching records in training data
+            matches = []
+
+            for train_idx, train_row in self.training_df.iterrows():
+                # Primary match: Practice + Insurance
+                if (train_row['Practice'] == consol_practice and
+                        train_row['Insurance Name'] == consol_insurance):
+
+                    train_procedure = train_row['Procedure_Codes_Set']
+                    train_icd = train_row['ICD_Codes_Set']
+
+                    # Secondary match: Code overlap
+                    code_match = False
+                    procedure_overlap = False
+                    icd_overlap = False
+
+                    # Check procedure code overlap
+                    if consol_procedure and train_procedure:
+                        procedure_overlap = bool(consol_procedure & train_procedure)
+
+                    # Check ICD code overlap
+                    if consol_icd and train_icd:
+                        icd_overlap = bool(consol_icd & train_icd)
+
+                    # Determine if codes match
+                    if match_on_procedure_only:
+                        code_match = procedure_overlap
+                    elif match_on_icd_only:
+                        code_match = icd_overlap
+                    else:
+                        # Match if EITHER procedure OR ICD codes overlap
+                        code_match = procedure_overlap or icd_overlap
+
+                    if code_match:
+                        matches.append({
+                            'train_idx': train_idx,
+                            'train_row': train_row,
+                            'procedure_overlap': procedure_overlap,
+                            'icd_overlap': icd_overlap
+                        })
+
+            if matches:
+                # If multiple matches, use the first one (can be enhanced with scoring)
+                best_match = matches[0]
+                train_row = best_match['train_row']
+
+                # Create enriched record
+                enriched_record = consol_row.copy()
+
+                # Add target columns from training data
+                for col in self.target_columns:
+                    if col in train_row.index:
+                        enriched_record[col] = train_row[col]
+                    else:
+                        enriched_record[col] = np.nan
+
+                # Add match quality metadata
+                enriched_record['Match_Quality'] = 'HIGH' if (
+                            best_match['procedure_overlap'] and best_match['icd_overlap']) else 'MEDIUM'
+                enriched_record['Matched_From_Training'] = 'Yes'
+                enriched_record['Training_Record_Index'] = best_match['train_idx']
+
+                matched_records.append(enriched_record)
+            else:
+                # No match found
+                consol_row['Match_Quality'] = 'NO_MATCH'
+                consol_row['Matched_From_Training'] = 'No'
+                consol_row['Training_Record_Index'] = np.nan
+
+                # Add empty target columns
+                for col in self.target_columns:
+                    consol_row[col] = np.nan
+
+                unmatched_records.append(consol_row)
+
+        # Create dataframes
+        self.matched_df = pd.DataFrame(matched_records)
+        self.unmatched_df = pd.DataFrame(unmatched_records)
+
+        print(f"✓ Matching complete:")
+        print(f"   Matched Records: {len(matched_records)}")
+        print(f"   Unmatched Records: {len(unmatched_records)}")
+        print(f"   Match Rate: {len(matched_records) / (len(matched_records) + len(unmatched_records)) * 100:.2f}%")
+
+    def generate_reports(self, output_path):
+        """
+        Generate output reports and save to Excel
+
+        Args:
+            output_path (str): Path to save output files
+        """
+        print(f"\n📝 Generating Reports...")
+
+        output_path = Path(output_path)
+        output_path.mkdir(parents=True, exist_ok=True)
+
+        # Report 1: Matched Records with Enriched Data
+        matched_output = output_path / '01_Matched_Records_Enriched.xlsx'
+        self.matched_df.to_excel(matched_output, index=False, sheet_name='Matched Records')
+        print(f"✓ Saved: {matched_output}")
+
+        # Report 2: Unmatched Records
+        unmatched_output = output_path / '02_Unmatched_Records.xlsx'
+        self.unmatched_df.to_excel(unmatched_output, index=False, sheet_name='Unmatched Records')
+        print(f"✓ Saved: {unmatched_output}")
+
+        # Report 3: Denial Summary Analysis
+        if len(self.matched_df) > 0:
+            summary_output = output_path / '03_Denial_Summary_Analysis.xlsx'
+
+            with pd.ExcelWriter(summary_output, engine='openpyxl') as writer:
+                # By Denial Type
+                if 'Denial Type' in self.matched_df.columns:
+                    denial_type_summary = self.matched_df['Denial Type'].value_counts().to_frame('Count')
+                    denial_type_summary.to_excel(writer, sheet_name='By Denial Type')
+
+                # By Root Cause
+                if 'Root Cause' in self.matched_df.columns:
+                    root_cause_summary = self.matched_df['Root Cause'].value_counts().to_frame('Count')
+                    root_cause_summary.to_excel(writer, sheet_name='By Root Cause')
+
+                # By Practice
+                if 'Practice' in self.matched_df.columns:
+                    practice_summary = self.matched_df['Practice'].value_counts().to_frame('Count')
+                    practice_summary.to_excel(writer, sheet_name='By Practice')
+
+                # By Insurance
+                if 'Insurance Name' in self.matched_df.columns:
+                    insurance_summary = self.matched_df['Insurance Name'].value_counts().to_frame('Count')
+                    insurance_summary.to_excel(writer, sheet_name='By Insurance')
+
+                # By Match Quality
+                quality_summary = self.matched_df['Match_Quality'].value_counts().to_frame('Count')
+                quality_summary.to_excel(writer, sheet_name='Match Quality')
+
+            print(f"✓ Saved: {summary_output}")
+
+        # Report 4: Full Combined Dataset
+        combined_output = output_path / '04_Full_Combined_Dataset.xlsx'
+
+        # Combine matched and unmatched (keep only relevant columns for consolidation)
+        combined_df = pd.concat([self.matched_df, self.unmatched_df], ignore_index=True, sort=False)
+        combined_df.to_excel(combined_output, index=False, sheet_name='Combined Data')
+        print(f"✓ Saved: {combined_output}")
+
+        return {
+            'matched_records': matched_output,
+            'unmatched_records': unmatched_output,
+            'summary_analysis': summary_output,
+            'combined_dataset': combined_output
+        }
+
+    def run_workflow(self, output_path='./denial_prediction_output'):
+        """
+        Execute the complete workflow
+
+        Args:
+            output_path (str): Path to save output files
+        """
+        print("=" * 70)
+        print("DENIAL PREDICTION ANALYTICS - WORKFLOW EXECUTION")
+        print("=" * 70)
+
+        # Step 1: Load files
+        if not self.load_excel_files():
+            return False
+
+        # Step 2: Prepare data
+        self.prepare_data()
+
+        # Step 3: Match records
+        self.match_records()
+
+        # Step 4: Generate reports
+        self.generate_reports(output_path)
+
+        print("\n" + "=" * 70)
+        print("✓ WORKFLOW COMPLETED SUCCESSFULLY")
+        print("=" * 70)
+
+        return True
+
+
+# ============================================================================
+# MAIN EXECUTION
+# ============================================================================
+
+if __name__ == "__main__":
+    # Configuration
+    INPUT_PATH = r"C:\Users\q5920\Downloads\Denial Prediction"
+    OUTPUT_PATH = r"C:\Users\q5920\Downloads\Denial Prediction\Output"
+
+    # Initialize and run workflow
+    analytics = DenialPredictionAnalytics(INPUT_PATH)
+
+    success = analytics.run_workflow(output_path=OUTPUT_PATH)
+
+    if success:
+        print("\n📊 Key Metrics:")
+        print(f"   Total Consolidation Records: {len(analytics.consolidation_df)}")
+        print(f"   Total Training Records: {len(analytics.training_df)}")
+        print(f"   Successfully Enriched Records: {len(analytics.matched_df)}")
+        print(f"   Records Requiring Manual Review: {len(analytics.unmatched_df)}")
+
+        # Display sample matched record
+        if len(analytics.matched_df) > 0:
+            print("\n📋 Sample Matched Record:")
+            print(analytics.matched_df.iloc[0][
+                      ['Practice', 'Insurance Name', 'Denial Type', 'Root Cause', 'Match_Quality']])
